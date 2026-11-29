@@ -15,5 +15,7 @@ namespace MauNyuci.Api.Repositories.Interfaces
         Task<Store?> GetByOwnerIdAsync(Guid ownerId);
         Task<Store?> GetByOwnerOrStaffIdAsync(Guid userId);
         Task<Store> UpdateAsync(Store store);
+        Task PromoteUserToOwnerAsync(Guid userId);
+        Task<bool> IsPhoneNumberExistsAsync(string phoneNumber, Guid? excludeStoreId = null);
     }
 }

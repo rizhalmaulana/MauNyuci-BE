@@ -99,11 +99,24 @@ namespace MauNyuci.Api.DTOs.Auth
     public class AuthResponseDto
     {
         public string Token { get; set; } = string.Empty;
+        public string? RefreshToken { get; set; }
+        public DateTime? ExpiresAtUtc { get; set; }
         public string FullName { get; set; } = string.Empty;
         public string Role { get; set; } = string.Empty;
         public string? StoreRole { get; set; }
         public string MembershipTier { get; set; } = string.Empty;
         public bool IsProfileComplete { get; set; }
+    }
+
+    public class RefreshTokenRequestDto
+    {
+        [Required(ErrorMessage = "Refresh token wajib diisi")]
+        public string RefreshToken { get; set; } = string.Empty;
+    }
+
+    public class LogoutRequestDto
+    {
+        public string? RefreshToken { get; set; }
     }
 
     public class CheckUserExistsRequestDto

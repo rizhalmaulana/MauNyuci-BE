@@ -10,10 +10,12 @@ namespace MauNyuci.Api.Services.Implementations
     public class StoreStaffService : IStoreStaffService
     {
         private readonly AppDbContext _context;
+        private readonly ITokenRevocationService _tokenRevocationService;
 
-        public StoreStaffService(AppDbContext context)
+        public StoreStaffService(AppDbContext context, ITokenRevocationService tokenRevocationService)
         {
             _context = context;
+            _tokenRevocationService = tokenRevocationService;
         }
 
         public async Task<StoreStaffResponseDto> AddStaffAsync(Guid storeId, Guid ownerId, StoreStaffCreateDto request)
@@ -142,6 +144,7 @@ namespace MauNyuci.Api.Services.Implementations
 
             _context.StoreStaffs.Remove(staff);
             await _context.SaveChangesAsync();
+            _tokenRevocationService.InvalidateUserCache(staff.UserId);
         }
 
         public async Task<StoreStaffResponseDto> UpdateStaffRoleAsync(Guid storeId, Guid ownerId, Guid staffId, StoreStaffUpdateDto request)
@@ -166,7 +169,30 @@ namespace MauNyuci.Api.Services.Implementations
             staff.Role = request.Role;
             staff.IsActive = request.IsActive;
 
+            // Jika staff dinonaktifkan, cabut sesi & refresh token-nya seketika
+            if (!request.IsActive && staff.User != null)
+            {
+                staff.User.TokenVersion += 1;
+                staff.User.UpdatedAt = DateTime.UtcNow;
+
+                var activeTokens = await _context.RefreshTokens
+                    .Where(rt => rt.UserId == staff.UserId && rt.RevokedAt == null)
+                    .ToListAsync();
+
+                var now = DateTime.UtcNow;
+                foreach (var token in activeTokens)
+                {
+                    token.RevokedAt = now;
+                    token.RevokedReason = "StaffDeactivated";
+                }
+            }
+
             await _context.SaveChangesAsync();
+
+            if (!request.IsActive)
+            {
+                _tokenRevocationService.InvalidateUserCache(staff.UserId);
+            }
 
             return new StoreStaffResponseDto
             {

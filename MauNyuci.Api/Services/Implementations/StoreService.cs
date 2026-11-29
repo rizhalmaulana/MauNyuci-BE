@@ -1,3 +1,4 @@
+using System.Globalization;
 using MauNyuci.Api.DTOs.Store;
 using MauNyuci.Api.Models;
 using MauNyuci.Api.Repositories.Interfaces;
@@ -20,26 +21,50 @@ namespace MauNyuci.Api.Services.Implementations
 
         public async Task<StoreResponseDto> CreateStoreAsync(Guid ownerId, StoreCreateRequestDto request)
         {
-            // 1. Siapkan mesin pembuat Geometri dengan standar GPS (SRID 4326)
+            // 1. Cek apakah user sudah memiliki toko
+            var existingStore = await _storeRepository.GetByOwnerIdAsync(ownerId);
+            if (existingStore != null)
+            {
+                throw new Exception("Anda sudah memiliki toko yang terdaftar.");
+            }
+
+            // 2. Normalisasi dan cek nomor telepon toko
+            var phoneNumber = !string.IsNullOrWhiteSpace(request.PhoneNumber)
+                ? request.PhoneNumber.Trim()
+                : request.StorePhoneNumber?.Trim();
+
+            if (!string.IsNullOrWhiteSpace(phoneNumber))
+            {
+                var phoneExists = await _storeRepository.IsPhoneNumberExistsAsync(phoneNumber);
+                if (phoneExists)
+                {
+                    throw new Exception("Nomor telepon toko sudah digunakan oleh toko lain.");
+                }
+            }
+
+            // 3. Siapkan mesin pembuat Geometri dengan standar GPS (SRID 4326)
             var geometryFactory = NtsGeometryServices.Instance.CreateGeometryFactory(srid: 4326);
             Point? storeLocation = null;
 
-            // 2. Jika Front-end mengirimkan Lat Lng, ubah menjadi tipe Point
+            // 4. Jika Front-end mengirimkan Lat Lng, ubah menjadi tipe Point
             if (request.Latitude.HasValue && request.Longitude.HasValue)
             {
                 // INGAT: Urutannya adalah (X, Y) -> (Longitude, Latitude)
                 storeLocation = geometryFactory.CreatePoint(new Coordinate(request.Longitude.Value, request.Latitude.Value));
             }
 
+            // 5. Parsing jam operasional dari berbagai variasi input (OperatingHours / OpenTime / CloseTime)
+            var (openTime, closeTime) = ParseOperatingHours(request.OperatingHours, request.OpenTime, request.CloseTime);
+
             var newStore = new Store
             {
                 OwnerId = ownerId,
-                Name = request.Name,
-                Address = request.Address,
+                Name = request.Name.Trim(),
+                Address = request.Address.Trim(),
                 Location = storeLocation,
-                StorePhoneNumber = request.StorePhoneNumber,
-                OpenTime = request.OpenTime,
-                CloseTime = request.CloseTime,
+                StorePhoneNumber = phoneNumber,
+                OpenTime = openTime,
+                CloseTime = closeTime,
                 HasPickupDeliveryService = request.HasPickupDeliveryService,
                 PickupDeliveryFee = request.PickupDeliveryFee,
                 MinOrderForPickup = request.MinOrderForPickup
@@ -50,7 +75,12 @@ namespace MauNyuci.Api.Services.Implementations
                 newStore.StoreImageUrl = await _mediaService.UploadImageAsync(request.ImageFile, "stores");
             }
 
+            // Simpan toko (StoreRepository.CreateAsync juga secara otomatis mempromosikan user ke role "Owner")
             var createdStore = await _storeRepository.CreateAsync(newStore);
+
+            // Memastikan promosi role Owner terpanggil
+            await _storeRepository.PromoteUserToOwnerAsync(ownerId);
+
             return MapToDto(createdStore);
         }
 
@@ -109,7 +139,19 @@ namespace MauNyuci.Api.Services.Implementations
 
             if (request.Name != null) store.Name = request.Name;
             if (request.Address != null) store.Address = request.Address;
-            if (request.StorePhoneNumber != null) store.StorePhoneNumber = request.StorePhoneNumber;
+
+            var updatePhone = !string.IsNullOrWhiteSpace(request.PhoneNumber)
+                ? request.PhoneNumber.Trim()
+                : request.StorePhoneNumber?.Trim();
+
+            if (updatePhone != null)
+            {
+                if (updatePhone != store.StorePhoneNumber && await _storeRepository.IsPhoneNumberExistsAsync(updatePhone, store.Id))
+                {
+                    throw new Exception("Nomor telepon toko sudah digunakan oleh toko lain.");
+                }
+                store.StorePhoneNumber = updatePhone;
+            }
             
             if (request.Latitude.HasValue && request.Longitude.HasValue)
             {
@@ -117,8 +159,15 @@ namespace MauNyuci.Api.Services.Implementations
                 store.Location = geometryFactory.CreatePoint(new Coordinate(request.Longitude.Value, request.Latitude.Value));
             }
 
-            if (request.OpenTime.HasValue) store.OpenTime = request.OpenTime.Value;
-            if (request.CloseTime.HasValue) store.CloseTime = request.CloseTime.Value;
+            if (!string.IsNullOrWhiteSpace(request.OpenTime))
+            {
+                store.OpenTime = ParseTimeSpan(request.OpenTime, store.OpenTime);
+            }
+            if (!string.IsNullOrWhiteSpace(request.CloseTime))
+            {
+                store.CloseTime = ParseTimeSpan(request.CloseTime, store.CloseTime);
+            }
+
             if (request.IsOpen.HasValue) store.IsOpen = request.IsOpen.Value;
             if (request.HasPickupDeliveryService.HasValue) store.HasPickupDeliveryService = request.HasPickupDeliveryService.Value;
             if (request.PickupDeliveryFee.HasValue) store.PickupDeliveryFee = request.PickupDeliveryFee.Value;
@@ -156,8 +205,53 @@ namespace MauNyuci.Api.Services.Implementations
                 StorePhoneNumber = store.StorePhoneNumber,
                 HasPickupDeliveryService = store.HasPickupDeliveryService,
                 PickupDeliveryFee = store.PickupDeliveryFee,
-                MinOrderForPickup = store.MinOrderForPickup
+                MinOrderForPickup = store.MinOrderForPickup,
+                IsStoreRegistered = true
             };
+        }
+
+        // Helper parsing OperatingHours, OpenTime, dan CloseTime fleksibel
+        private static (TimeSpan Open, TimeSpan Close) ParseOperatingHours(string? operatingHours, string? openTimeStr, string? closeTimeStr)
+        {
+            var defaultOpen = new TimeSpan(8, 0, 0);
+            var defaultClose = new TimeSpan(20, 0, 0);
+
+            var open = ParseTimeSpan(openTimeStr, defaultOpen);
+            var close = ParseTimeSpan(closeTimeStr, defaultClose);
+
+            // Jika open/close masih default dan operatingHours dikirimkan (misal: "08:00 - 20:00")
+            if (!string.IsNullOrWhiteSpace(operatingHours) && (string.IsNullOrWhiteSpace(openTimeStr) || string.IsNullOrWhiteSpace(closeTimeStr)))
+            {
+                var parts = operatingHours.Split(new[] { '-', '–' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length == 2)
+                {
+                    if (string.IsNullOrWhiteSpace(openTimeStr))
+                        open = ParseTimeSpan(parts[0].Trim(), defaultOpen);
+                    if (string.IsNullOrWhiteSpace(closeTimeStr))
+                        close = ParseTimeSpan(parts[1].Trim(), defaultClose);
+                }
+            }
+
+            return (open, close);
+        }
+
+        private static TimeSpan ParseTimeSpan(string? timeStr, TimeSpan defaultTime)
+        {
+            if (string.IsNullOrWhiteSpace(timeStr)) return defaultTime;
+
+            timeStr = timeStr.Trim();
+            if (TimeSpan.TryParse(timeStr, out var parsed))
+            {
+                return parsed;
+            }
+
+            if (DateTime.TryParseExact(timeStr, new[] { "H:mm", "HH:mm", "H:mm:ss", "HH:mm:ss", "hh:mm", "hh:mm:ss" },
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt))
+            {
+                return dt.TimeOfDay;
+            }
+
+            return defaultTime;
         }
     }
 }

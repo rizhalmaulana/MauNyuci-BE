@@ -12,10 +12,14 @@ API_RESPONSE_FORMAT.md
 bin/
 obj/
 
-# Logs
+# Logs & Backups
 *.log
+logs/
+backups/
 
 # Environment
+.env
+**/.env
 appsettings.*.json
 !appsettings.json
 !appsettings.Development.json

@@ -20,25 +20,35 @@ namespace MauNyuci.Api.Controllers
         }
 
         [HttpPost("register-store")]
-        [Authorize] // Harus login untuk buat toko
+        [Authorize] // Dapat diakses oleh user aktif yang sedang login dengan Bearer Token (baik Role Customer maupun lainnya)
         public async Task<IActionResult> CreateStore([FromForm] StoreCreateRequestDto request)
         {
             // Mengambil ID User dari Token JWT yang sedang login
             var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
 
             if (userIdClaim == null)
-                return Unauthorized(new { message = "Token tidak valid atau User tidak ditemukan." });
+                return Unauthorized(new { success = false, message = "Token tidak valid atau User tidak ditemukan." });
 
             var userId = Guid.Parse(userIdClaim);
 
             try
             {
                 var result = await _storeService.CreateStoreAsync(userId, request);
-                return Ok(result);
+                return Ok(new
+                {
+                    success = true,
+                    message = "Pendaftaran toko berhasil",
+                    data = new
+                    {
+                        id = result.Id,
+                        name = result.Name,
+                        isStoreRegistered = true
+                    }
+                });
             }
             catch (Exception ex)
             {
-                return BadRequest(new { message = ex.Message });
+                return BadRequest(new { success = false, message = ex.Message });
             }
         }
 

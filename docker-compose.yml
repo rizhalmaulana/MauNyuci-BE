@@ -1,66 +1,101 @@
-version: '3.8'
+# ==============================================================================
+# MauNyuci Backend - Isolated Production Stack (Multi-Service VPS)
+# Dirancang untuk VPS 'beyond-service' (2 vCPU, 4 GB RAM, 60 GB Storage)
+# bersama Shared Caddy Gateway (/srv/proxy) melalui external network bts_proxy_net.
+#
+# Prasyarat 1x di VPS sebelum menjalankan stack ini:
+#   docker network create bts_proxy_net
+# ==============================================================================
+
+x-default-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
-  db:
-    # Menggunakan PostGIS karena kita pakai tipe data spasial (Location)
+  maunyuci_db:
+    # Menggunakan PostGIS karena fitur geolokasi memakai tipe data spasial (Location)
     image: postgis/postgis:15-3.3
     container_name: maunyuci_db
     restart: unless-stopped
+    # Mitigasi Noisy Neighbor (Resource Limits)
+    cpus: 0.75
+    mem_limit: 768m
+    pids_limit: 200
+    security_opt:
+      - no-new-privileges:true
     environment:
-      POSTGRES_USER: maunyuci_admin
-      # GANTI PASSWORD INI DI VPS NANTI:
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-RahasiaNegara123!}
-      POSTGRES_DB: mau_nyuci_db
+      POSTGRES_USER: ${DB_USER:-maunyuci_admin}
+      # Wajib diisi melalui file .env di VPS:
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD wajib diisi di file .env}
+      POSTGRES_DB: ${DB_NAME:-mau_nyuci_db}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    ports:
-      # Hanya bind ke localhost demi keamanan, jangan diekspos ke publik internet
-      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-maunyuci_admin} -d ${DB_NAME:-mau_nyuci_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    logging: *default-logging
+    # Database HANYA di network internal (TIDAK boleh masuk bts_proxy_net)
     networks:
-      - maunyuci_network
+      - maunyuci_internal
 
-  api:
+  maunyuci_api:
     build:
       context: .
       dockerfile: Dockerfile
+    image: maunyuci-api:latest
     container_name: maunyuci_api
     restart: unless-stopped
+    # Mitigasi Noisy Neighbor (Resource Limits)
+    cpus: 1.0
+    mem_limit: 768m
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
     environment:
       - ASPNETCORE_ENVIRONMENT=Production
-      # Connection String diarahkan ke service 'db' (bukan localhost)
-      - ConnectionStrings__DefaultConnection=Host=db;Database=mau_nyuci_db;Username=maunyuci_admin;Password=${DB_PASSWORD:-RahasiaNegara123!}
+      # Connection String diarahkan ke service internal 'maunyuci_db'
+      - ConnectionStrings__DefaultConnection=Host=maunyuci_db;Database=${DB_NAME:-mau_nyuci_db};Username=${DB_USER:-maunyuci_admin};Password=${DB_PASSWORD:?DB_PASSWORD wajib diisi di file .env}
+      # Wajib diisi melalui file .env di VPS (minimal 32 karakter, ganti dari key lama!)
+      - Jwt__Key=${JWT_KEY:?JWT_KEY wajib diisi minimal 32 karakter di file .env}
+      - Jwt__AccessTokenExpirationMinutes=${JWT_ACCESS_TOKEN_MINUTES:-10080}
+      - Jwt__RefreshTokenExpirationDays=${JWT_REFRESH_TOKEN_DAYS:-30}
+      # Keamanan SignalR (/orderHub): set false sementara hanya jika mobile app belum kirim ?access_token=
+      - SignalR__RequireAuth=${SIGNALR_REQUIRE_AUTH:-true}
+      # Opsional: isi di .env jika ingin membuka Hangfire Dashboard (/hangfire) di Production
+      - Hangfire__DashboardUsername=${HANGFIRE_USER:-}
+      - Hangfire__DashboardPassword=${HANGFIRE_PASSWORD:-}
     depends_on:
-      - db
-    ports:
-      # Mengikat Kestrel ke port 8080 internal
-      - "127.0.0.1:8080:8080"
+      maunyuci_db:
+        condition: service_healthy
+    expose:
+      - "8080"
     volumes:
-      # Inject file appsettings.Production.json dari host ke dalam container (ReadOnly)
+      # Inject file konfigurasi & kredensial Firebase dari host ke dalam container (ReadOnly)
       - ./MauNyuci.Api/appsettings.Production.json:/app/appsettings.Production.json:ro
+      - ./MauNyuci.Api/firebase-service-account.json:/app/firebase-service-account.json:ro
+      # Persist file rolling log Serilog
+      - api_logs:/app/logs
+    logging: *default-logging
     networks:
-      - maunyuci_network
-
-  caddy:
-    image: caddy:2-alpine
-    container_name: maunyuci_caddy
-    restart: unless-stopped
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-    depends_on:
-      - api
-    networks:
-      - maunyuci_network
+      maunyuci_internal:
+      bts_proxy_net:
+        # Alias DNS unik di shared network agar tidak pernah bentrok dengan service lain
+        aliases:
+          - maunyuci_api
 
 volumes:
   postgres_data:
-  caddy_data:
-  caddy_config:
+  api_logs:
 
 networks:
-  maunyuci_network:
+  maunyuci_internal:
     driver: bridge
+    internal: true
+  bts_proxy_net:
+    external: true
+    name: bts_proxy_net

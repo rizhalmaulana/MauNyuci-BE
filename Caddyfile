@@ -1,5 +1,13 @@
-# Ganti 'api.domainanda.com' dengan subdomain/domain asli Anda
-api.domainanda.com {
-    # Reverse proxy meneruskan request ke service 'api' port 8080 di docker network
+{$API_DOMAIN:api.beyondtalentservice.id} {
+    # Security headers standar untuk API Production
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    # Reverse proxy meneruskan request (termasuk SignalR WebSocket) ke service 'api' port 8080
     reverse_proxy api:8080
 }

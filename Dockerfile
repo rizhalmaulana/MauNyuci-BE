@@ -17,7 +17,14 @@ FROM base AS final
 WORKDIR /app
 COPY --from=publish /app/publish .
 
-# Environment vars untuk memastikan berjalan di Production
+# Siapkan folder logs yang dapat ditulis oleh non-root user ($APP_UID)
+RUN mkdir -p /app/logs && chown -R $APP_UID:$APP_UID /app/logs
+
+# Environment vars untuk memastikan berjalan di Production dan listen di port 8080
 ENV ASPNETCORE_ENVIRONMENT=Production
+ENV ASPNETCORE_URLS=http://+:8080
+
+# Jalankan sebagai non-root user bawaan image .NET 9 untuk keamanan container
+USER $APP_UID
 
 ENTRYPOINT ["dotnet", "MauNyuci.Api.dll"]

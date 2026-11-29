@@ -1,0 +1,39 @@
+# Git & IDE
+.git
+.gitignore
+.vs
+.vscode
+.idea
+*.user
+*.suo
+
+# Build outputs
+**/bin
+**/obj
+
+# Secrets & Environment files (NEVER bake into Docker image; mount at runtime instead)
+.env
+**/.env
+*.env
+firebase-service-account.json
+**/firebase-service-account.json
+appsettings.Production.json
+**/appsettings.Production.json
+appsettings.Development.json
+**/appsettings.Development.json
+
+# Non-API assets & docs
+LandingPage-BTS
+MauNyuci.Tests
+deploy
+scripts
+backups
+logs
+.agents
+.github
+README.md
+*.md
+docker-compose.yml
+**/docker-compose.yml
+Caddyfile
+**/Caddyfile

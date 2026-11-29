@@ -1,0 +1,2 @@
+# Pastikan shell scripts untuk VPS Linux selalu menggunakan LF line endings
+*.sh text eol=lf

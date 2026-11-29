@@ -21,7 +21,8 @@ namespace MauNyuci.Api.Repositories.Implementations
                          && m.AppType == appType
                          && (string.IsNullOrEmpty(m.RequiredRole) 
                              || m.RequiredRole == role 
-                             || (m.RequiredRole == "Store" && (role == "Owner" || role == "StoreStaff")))
+                             || (m.RequiredRole == "Store" && (role == "Owner" || role == "StoreStaff"))
+                             || (m.RequiredRole == "Customer" && role == "Owner"))
                          && (m.RequiredMembershipTierId == null || m.RequiredMembershipTier!.Name == membershipTier))
                 .OrderBy(m => m.SortOrder)
                 .ToListAsync();

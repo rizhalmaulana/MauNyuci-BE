@@ -6,6 +6,9 @@ namespace MauNyuci.Api.Services.Interfaces
     {
         Task<AuthResponseDto?> RegisterLocalAsync(RegisterRequestDto request);
         Task<AuthResponseDto?> LoginLocalAsync(LoginRequestDto request);
+        Task<AuthResponseDto?> RefreshTokenAsync(RefreshTokenRequestDto request);
+        Task LogoutAsync(Guid userId, string? refreshToken);
+        Task LogoutAllDevicesAsync(Guid userId);
         Task<UserProfileResponseDto?> GetUserProfileAsync(Guid userId);
         Task<UserProfileResponseDto> UpdateProfileAsync(Guid userId, UpdateProfileRequestDto request);
         Task<CheckUserExistsResponseDto> CheckUserExistsAsync(CheckUserExistsRequestDto request);

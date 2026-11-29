@@ -1,0 +1,43 @@
+# ==============================================================================
+# Shared Caddy Reverse Proxy Gateway (/srv/proxy)
+# Satu-satunya container yang memegang port 80 & 443 di VPS 'beyond-service'.
+# Mengelola Auto-HTTPS & routing ke semua stack terisolasi via bts_proxy_net.
+# ==============================================================================
+
+services:
+  bts_caddy:
+    image: caddy:2-alpine
+    container_name: bts_caddy
+    restart: unless-stopped
+    cpus: 0.5
+    mem_limit: 128m
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - MAUNYUCI_API_DOMAIN=${MAUNYUCI_API_DOMAIN:-api.beyondtalentservice.id}
+      - BEYOND_OFFICE_DOMAIN=${BEYOND_OFFICE_DOMAIN:-office.beyondtalentservice.id}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - bts_proxy_net
+
+volumes:
+  caddy_data:
+  caddy_config:
+
+networks:
+  bts_proxy_net:
+    name: bts_proxy_net
+    driver: bridge

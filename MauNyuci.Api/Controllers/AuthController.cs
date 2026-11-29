@@ -3,6 +3,7 @@ using MauNyuci.Api.Services.Implementations;
 using MauNyuci.Api.Services.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using System.Security.Claims;
 
 namespace MauNyuci.Api.Controllers
@@ -19,6 +20,7 @@ namespace MauNyuci.Api.Controllers
         }
 
         [HttpPost("register")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> Register([FromBody] RegisterRequestDto request)
         {
             var result = await _authService.RegisterLocalAsync(request);
@@ -28,6 +30,7 @@ namespace MauNyuci.Api.Controllers
         }
 
         [HttpPost("login")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> Login([FromBody] LoginRequestDto request)
         {
             try
@@ -104,6 +107,7 @@ namespace MauNyuci.Api.Controllers
         }
 
         [HttpPost("check-exists")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> CheckUserExists([FromBody] CheckUserExistsRequestDto request)
         {
             if (string.IsNullOrWhiteSpace(request.PhoneNumber) && string.IsNullOrWhiteSpace(request.Email))
@@ -114,6 +118,7 @@ namespace MauNyuci.Api.Controllers
         }
 
         [HttpPost("firebase-auth")]
+        [EnableRateLimiting("auth")]
         public async Task<IActionResult> FirebaseAuth([FromBody] FirebaseAuthRequestDto request)
         {
             try
@@ -127,6 +132,52 @@ namespace MauNyuci.Api.Controllers
             {
                 return BadRequest(new { message = ex.Message });
             }
+        }
+
+        [HttpPost("refresh-token")]
+        [EnableRateLimiting("auth")]
+        public async Task<IActionResult> RefreshToken([FromBody] RefreshTokenRequestDto request)
+        {
+            try
+            {
+                var result = await _authService.RefreshTokenAsync(request);
+                if (result == null)
+                    return Unauthorized(new { message = "Refresh token tidak valid atau sudah kadaluarsa." });
+
+                return Ok(result);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return Unauthorized(new { message = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+        }
+
+        [HttpPost("logout")]
+        [Authorize]
+        public async Task<IActionResult> Logout([FromBody] LogoutRequestDto? request = null)
+        {
+            var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
+                return Unauthorized(new { message = "Token tidak valid." });
+
+            await _authService.LogoutAsync(userId, request?.RefreshToken);
+            return Ok(new { message = "Berhasil logout." });
+        }
+
+        [HttpPost("logout-all")]
+        [Authorize]
+        public async Task<IActionResult> LogoutAllDevices()
+        {
+            var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+            if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out var userId))
+                return Unauthorized(new { message = "Token tidak valid." });
+
+            await _authService.LogoutAllDevicesAsync(userId);
+            return Ok(new { message = "Berhasil logout dari semua perangkat." });
         }
     }
 }

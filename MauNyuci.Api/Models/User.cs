@@ -47,6 +47,12 @@ namespace MauNyuci.Api.Models
         public MembershipTier? TierInfo { get; set; }
         public bool IsActive { get; set; } = true;
 
+        /// <summary>
+        /// Versi sesi JWT. Dinaikkan saat logout-all, ganti password, atau penonaktifan akun
+        /// untuk langsung mencabut semua access token lama.
+        /// </summary>
+        public int TokenVersion { get; set; } = 1;
+
         [MaxLength(255)]
         public string? FcmToken { get; set; }
 

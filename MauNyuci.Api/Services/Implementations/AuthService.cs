@@ -8,6 +8,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace MauNyuci.Api.Services.Implementations
@@ -17,12 +18,18 @@ namespace MauNyuci.Api.Services.Implementations
         private readonly AppDbContext _context;
         private readonly IConfiguration _config;
         private readonly IMediaService _mediaService;
+        private readonly ITokenRevocationService _tokenRevocationService;
 
-        public AuthService(AppDbContext context, IConfiguration config, IMediaService mediaService)
+        public AuthService(
+            AppDbContext context,
+            IConfiguration config,
+            IMediaService mediaService,
+            ITokenRevocationService tokenRevocationService)
         {
             _context = context;
             _config = config;
             _mediaService = mediaService;
+            _tokenRevocationService = tokenRevocationService;
         }
 
         // Logika Register Manual
@@ -56,15 +63,7 @@ namespace MauNyuci.Api.Services.Implementations
             // Reload user with TierInfo for response
             user = await _context.User.Include(u => u.TierInfo).FirstAsync(u => u.Id == user.Id);
 
-            return new AuthResponseDto
-            {
-                Token = GenerateJwtToken(user),
-                FullName = user.FullName,
-                Role = user.Role,
-                StoreRole = null,
-                MembershipTier = user.TierInfo?.Name ?? MembershipTierConstants.Regular,
-                IsProfileComplete = true
-            };
+            return await BuildAuthResponseAsync(user, staff: null, isProfileComplete: true);
         }
 
         // Logika Login Manual
@@ -85,10 +84,22 @@ namespace MauNyuci.Api.Services.Implementations
                 throw new Exception("Akun Anda telah dinonaktifkan. Silakan hubungi admin.");
             }
 
-            // Validasi AppType
-            if (request.AppType == "Customer" && user.Role != "Customer")
+            // Validasi dan Sinkronisasi AppType
+            // Jika login ke aplikasi Toko dan user sebenarnya sudah memiliki toko terdaftar, sinkronisasikan role ke "Owner"
+            if (request.AppType == "Store" && user.Role != "Owner" && user.Role != "StoreStaff")
             {
-                throw new Exception("Akun ini terdaftar sebagai Karyawan/Pemilik Toko atau Driver. Tidak dapat digunakan pada aplikasi Customer.");
+                var hasStore = await _context.Store.AnyAsync(s => s.OwnerId == user.Id);
+                if (hasStore)
+                {
+                    user.Role = "Owner";
+                    user.UpdatedAt = DateTime.UtcNow;
+                    await _context.SaveChangesAsync();
+                }
+            }
+
+            if (request.AppType == "Customer" && user.Role != "Customer" && user.Role != "Owner")
+            {
+                throw new Exception("Akun ini terdaftar sebagai Karyawan Toko atau Driver. Tidak dapat digunakan pada aplikasi Customer.");
             }
             if (request.AppType == "Store" && user.Role != "Owner" && user.Role != "StoreStaff")
             {
@@ -113,15 +124,7 @@ namespace MauNyuci.Api.Services.Implementations
                 }
             }
 
-            return new AuthResponseDto
-            {
-                Token = GenerateJwtToken(user, staff),
-                FullName = user.FullName,
-                Role = user.Role,
-                StoreRole = user.Role == "Owner" ? "Owner" : staff?.Role,
-                MembershipTier = user.TierInfo?.Name ?? MembershipTierConstants.Regular,
-                IsProfileComplete = !string.IsNullOrEmpty(user.PhoneNumber)
-            };
+            return await BuildAuthResponseAsync(user, staff, !string.IsNullOrEmpty(user.PhoneNumber));
         }
 
         // Data Profil
@@ -194,18 +197,41 @@ namespace MauNyuci.Api.Services.Implementations
             return (await GetUserProfileAsync(userId))!;
         }
 
-        // Generator Tiket JWT
-        private string GenerateJwtToken(User user, StoreStaff? staff = null)
+        // Generator Tiket JWT + Refresh Token
+        private async Task<AuthResponseDto> BuildAuthResponseAsync(User user, StoreStaff? staff, bool isProfileComplete)
+        {
+            var (accessToken, expiresAtUtc) = GenerateJwtToken(user, staff);
+            var (rawRefreshToken, _) = await CreateRefreshTokenAsync(user.Id);
+
+            return new AuthResponseDto
+            {
+                Token = accessToken,
+                RefreshToken = rawRefreshToken,
+                ExpiresAtUtc = expiresAtUtc,
+                FullName = user.FullName,
+                Role = user.Role,
+                StoreRole = user.Role == "Owner" ? "Owner" : staff?.Role,
+                MembershipTier = user.TierInfo?.Name ?? MembershipTierConstants.Regular,
+                IsProfileComplete = isProfileComplete
+            };
+        }
+
+        private (string Token, DateTime ExpiresAtUtc) GenerateJwtToken(User user, StoreStaff? staff = null)
         {
             var securityKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(_config["Jwt:Key"]!));
             var credentials = new SigningCredentials(securityKey, SecurityAlgorithms.HmacSha256);
+
+            var expirationMinutes = _config.GetValue<int>("Jwt:AccessTokenExpirationMinutes", 10080); // Default 7 hari agar kompatibel dengan mobile app
+            if (expirationMinutes <= 0) expirationMinutes = 10080;
+            var expiresAtUtc = DateTime.UtcNow.AddMinutes(expirationMinutes);
 
             var claims = new List<Claim>
             {
                 new Claim(JwtRegisteredClaimNames.Sub, user.Id.ToString()),
                 new Claim(ClaimTypes.Name, user.FullName),
                 new Claim(ClaimTypes.Role, user.Role),
-                new Claim("MembershipTier", user.TierInfo?.Name ?? MembershipTierConstants.Regular)
+                new Claim("MembershipTier", user.TierInfo?.Name ?? MembershipTierConstants.Regular),
+                new Claim("token_version", user.TokenVersion.ToString())
             };
 
             if (staff != null)
@@ -218,10 +244,155 @@ namespace MauNyuci.Api.Services.Implementations
                 issuer: _config["Jwt:Issuer"],
                 audience: _config["Jwt:Audience"],
                 claims: claims,
-                expires: DateTime.Now.AddDays(7), // Token berlaku 7 hari
+                expires: expiresAtUtc,
                 signingCredentials: credentials);
 
-            return new JwtSecurityTokenHandler().WriteToken(token);
+            return (new JwtSecurityTokenHandler().WriteToken(token), expiresAtUtc);
+        }
+
+        private async Task<(string RawToken, string TokenHash)> CreateRefreshTokenAsync(Guid userId)
+        {
+            var rawToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(64));
+            var tokenHash = HashToken(rawToken);
+
+            var refreshDays = _config.GetValue<int>("Jwt:RefreshTokenExpirationDays", 30);
+            if (refreshDays <= 0) refreshDays = 30;
+
+            var refreshToken = new RefreshToken
+            {
+                UserId = userId,
+                TokenHash = tokenHash,
+                CreatedAt = DateTime.UtcNow,
+                ExpiresAt = DateTime.UtcNow.AddDays(refreshDays)
+            };
+
+            _context.RefreshTokens.Add(refreshToken);
+            await _context.SaveChangesAsync();
+
+            return (rawToken, tokenHash);
+        }
+
+        private static string HashToken(string rawToken)
+        {
+            var hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(rawToken));
+            return Convert.ToHexString(hashBytes);
+        }
+
+        private async Task RevokeAllActiveRefreshTokensAsync(Guid userId, string reason)
+        {
+            var activeTokens = await _context.RefreshTokens
+                .Where(rt => rt.UserId == userId && rt.RevokedAt == null)
+                .ToListAsync();
+
+            var now = DateTime.UtcNow;
+            foreach (var token in activeTokens)
+            {
+                token.RevokedAt = now;
+                token.RevokedReason = reason;
+            }
+        }
+
+        public async Task<AuthResponseDto?> RefreshTokenAsync(RefreshTokenRequestDto request)
+        {
+            if (string.IsNullOrWhiteSpace(request.RefreshToken))
+                return null;
+
+            var incomingHash = HashToken(request.RefreshToken.Trim());
+            var storedToken = await _context.RefreshTokens
+                .Include(rt => rt.User)
+                    .ThenInclude(u => u.TierInfo)
+                .FirstOrDefaultAsync(rt => rt.TokenHash == incomingHash);
+
+            if (storedToken == null)
+                return null;
+
+            var user = storedToken.User;
+
+            // Reuse Detection: Jika token yang sudah direvoke dipakai ulang, cabut semua sesi user demi keamanan
+            if (storedToken.IsRevoked)
+            {
+                await RevokeAllActiveRefreshTokensAsync(user.Id, "ReuseDetected");
+                user.TokenVersion += 1;
+                user.UpdatedAt = DateTime.UtcNow;
+                await _context.SaveChangesAsync();
+                _tokenRevocationService.InvalidateUserCache(user.Id);
+
+                throw new UnauthorizedAccessException("Refresh token sudah tidak berlaku. Demi keamanan, semua sesi telah diakhiri.");
+            }
+
+            if (storedToken.IsExpired)
+                return null;
+
+            if (!user.IsActive)
+                throw new UnauthorizedAccessException("Akun Anda telah dinonaktifkan. Silakan hubungi admin.");
+
+            StoreStaff? staff = null;
+            if (user.Role == "StoreStaff")
+            {
+                staff = await _context.StoreStaffs.FirstOrDefaultAsync(s => s.UserId == user.Id);
+                if (staff != null && !staff.IsActive)
+                {
+                    throw new UnauthorizedAccessException("Akun Staff Anda dinonaktifkan dari Toko.");
+                }
+            }
+
+            // Rotation: Revoke token lama dan terbitkan pasangan Access + Refresh Token baru
+            var (newRawRefreshToken, newTokenHash) = await CreateRefreshTokenAsync(user.Id);
+            storedToken.RevokedAt = DateTime.UtcNow;
+            storedToken.ReplacedByTokenHash = newTokenHash;
+            storedToken.RevokedReason = "Rotated";
+            await _context.SaveChangesAsync();
+
+            var (accessToken, expiresAtUtc) = GenerateJwtToken(user, staff);
+
+            return new AuthResponseDto
+            {
+                Token = accessToken,
+                RefreshToken = newRawRefreshToken,
+                ExpiresAtUtc = expiresAtUtc,
+                FullName = user.FullName,
+                Role = user.Role,
+                StoreRole = user.Role == "Owner" ? "Owner" : staff?.Role,
+                MembershipTier = user.TierInfo?.Name ?? MembershipTierConstants.Regular,
+                IsProfileComplete = !string.IsNullOrEmpty(user.PhoneNumber)
+            };
+        }
+
+        public async Task LogoutAsync(Guid userId, string? refreshToken)
+        {
+            var user = await _context.User.FirstOrDefaultAsync(u => u.Id == userId);
+            if (user == null) return;
+
+            if (!string.IsNullOrWhiteSpace(refreshToken))
+            {
+                var tokenHash = HashToken(refreshToken.Trim());
+                var storedToken = await _context.RefreshTokens
+                    .FirstOrDefaultAsync(rt => rt.UserId == userId && rt.TokenHash == tokenHash && rt.RevokedAt == null);
+
+                if (storedToken != null)
+                {
+                    storedToken.RevokedAt = DateTime.UtcNow;
+                    storedToken.RevokedReason = "UserLogout";
+                }
+            }
+
+            // Naikkan TokenVersion agar access token yang sedang dipakai langsung tercabut
+            user.TokenVersion += 1;
+            user.UpdatedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+            _tokenRevocationService.InvalidateUserCache(userId);
+        }
+
+        public async Task LogoutAllDevicesAsync(Guid userId)
+        {
+            var user = await _context.User.FirstOrDefaultAsync(u => u.Id == userId);
+            if (user == null) return;
+
+            await RevokeAllActiveRefreshTokensAsync(userId, "LogoutAllDevices");
+            user.TokenVersion += 1;
+            user.UpdatedAt = DateTime.UtcNow;
+            await _context.SaveChangesAsync();
+            _tokenRevocationService.InvalidateUserCache(userId);
         }
 
         public async Task<CheckUserExistsResponseDto> CheckUserExistsAsync(CheckUserExistsRequestDto request)
@@ -271,10 +442,21 @@ namespace MauNyuci.Api.Services.Implementations
                     if (!existingUser.IsActive)
                         throw new Exception("Akun Anda telah dinonaktifkan. Silakan hubungi admin.");
 
-                    // Validasi AppType
-                    if (request.AppType == "Customer" && existingUser.Role != "Customer")
+                    // Validasi dan Sinkronisasi AppType
+                    if (request.AppType == "Store" && existingUser.Role != "Owner" && existingUser.Role != "StoreStaff")
                     {
-                        throw new Exception("Akun ini terdaftar sebagai Karyawan/Pemilik Toko atau Driver. Tidak dapat digunakan pada aplikasi Customer.");
+                        var hasStore = await _context.Store.AnyAsync(s => s.OwnerId == existingUser.Id);
+                        if (hasStore)
+                        {
+                            existingUser.Role = "Owner";
+                            existingUser.UpdatedAt = DateTime.UtcNow;
+                            await _context.SaveChangesAsync();
+                        }
+                    }
+
+                    if (request.AppType == "Customer" && existingUser.Role != "Customer" && existingUser.Role != "Owner")
+                    {
+                        throw new Exception("Akun ini terdaftar sebagai Karyawan Toko atau Driver. Tidak dapat digunakan pada aplikasi Customer.");
                     }
                     if (request.AppType == "Store" && existingUser.Role != "Owner" && existingUser.Role != "StoreStaff")
                     {
@@ -284,6 +466,10 @@ namespace MauNyuci.Api.Services.Implementations
                     if (existingUser.Role == "StoreStaff")
                     {
                         staff = await _context.StoreStaffs.FirstOrDefaultAsync(s => s.UserId == existingUser.Id);
+                        if (staff != null && !staff.IsActive)
+                        {
+                            throw new Exception("Akun Staff Anda dinonaktifkan dari Toko.");
+                        }
                     }
 
                     if (request.AppType == "Driver")
@@ -295,15 +481,7 @@ namespace MauNyuci.Api.Services.Implementations
                         }
                     }
 
-                    return new AuthResponseDto
-                    {
-                        Token = GenerateJwtToken(existingUser, staff),
-                        FullName = existingUser.FullName,
-                        Role = existingUser.Role,
-                        StoreRole = existingUser.Role == "Owner" ? "Owner" : staff?.Role,
-                        MembershipTier = existingUser.TierInfo?.Name ?? MembershipTierConstants.Regular,
-                        IsProfileComplete = !string.IsNullOrEmpty(existingUser.PhoneNumber)
-                    };
+                    return await BuildAuthResponseAsync(existingUser, staff, !string.IsNullOrEmpty(existingUser.PhoneNumber));
                 }
 
                 if (request.AppType != "Customer")
@@ -328,19 +506,12 @@ namespace MauNyuci.Api.Services.Implementations
                 // Reload user to get TierInfo
                 newUser = await _context.User.Include(u => u.TierInfo).FirstAsync(u => u.Id == newUser.Id);
 
-                return new AuthResponseDto
-                {
-                    Token = GenerateJwtToken(newUser),
-                    FullName = newUser.FullName,
-                    Role = newUser.Role,
-                    StoreRole = null,
-                    MembershipTier = newUser.TierInfo?.Name ?? MembershipTierConstants.Regular,
-                    IsProfileComplete = !string.IsNullOrEmpty(newUser.PhoneNumber)
-                };
+                return await BuildAuthResponseAsync(newUser, staff: null, !string.IsNullOrEmpty(newUser.PhoneNumber));
             }
             catch (Exception ex)
             {
-                if (ex.Message == "Akun Anda telah dinonaktifkan. Silakan hubungi admin." || 
+                if (ex.Message == "Akun Anda telah dinonaktifkan. Silakan hubungi admin." ||
+                    ex.Message.Contains("dinonaktifkan dari Toko") ||
                     ex.Message.Contains("Tidak dapat digunakan pada aplikasi") ||
                     ex.Message.Contains("Tidak dapat login di aplikasi") ||
                     ex.Message.Contains("bukan akun Driver") ||
@@ -365,9 +536,13 @@ namespace MauNyuci.Api.Services.Implementations
                 throw new Exception("Password lama tidak sesuai.");
 
             user.PasswordHash = BCrypt.Net.BCrypt.HashPassword(request.NewPassword);
-            
+            user.TokenVersion += 1;
+            user.UpdatedAt = DateTime.UtcNow;
+
+            await RevokeAllActiveRefreshTokensAsync(userId, "PasswordChanged");
             _context.User.Update(user);
             await _context.SaveChangesAsync();
+            _tokenRevocationService.InvalidateUserCache(userId);
 
             return true;
         }

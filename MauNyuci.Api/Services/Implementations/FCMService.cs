@@ -1,3 +1,4 @@
+using FirebaseAdmin;
 using FirebaseAdmin.Messaging;
 using MauNyuci.Api.Services.Interfaces;
 
@@ -18,6 +19,12 @@ namespace MauNyuci.Api.Services.Implementations
             {
                 if (string.IsNullOrEmpty(fcmToken))
                     return false;
+
+                if (FirebaseApp.DefaultInstance == null)
+                {
+                    _logger.LogWarning("FirebaseApp belum terinisialisasi (pastikan firebase-service-account.json tersedia). Push notification dilewati.");
+                    return false;
+                }
 
                 var message = new Message()
                 {

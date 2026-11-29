@@ -1,0 +1,33 @@
+name: MauNyuci Backend CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    name: Build, Test & Verify Docker Image
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 9.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Restore dependencies
+        run: dotnet restore MauNyuci.sln
+
+      - name: Build (Release)
+        run: dotnet build MauNyuci.sln -c Release --no-restore
+
+      - name: Run Automated Tests
+        run: dotnet test MauNyuci.sln -c Release --no-build --verbosity normal
+
+      - name: Verify Docker Image Build
+        run: docker build -t maunyuci-api:ci-check .

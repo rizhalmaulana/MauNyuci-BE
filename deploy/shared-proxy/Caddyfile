@@ -1,0 +1,43 @@
+# ==============================================================================
+# Shared Caddyfile (/srv/proxy/Caddyfile) - VPS 'beyond-service'
+# Validasi sebelum reload (zero-downtime):
+#   ./reload-caddy.sh
+# ==============================================================================
+
+(security_headers) {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+}
+
+# 1. MauNyuci Backend API (.NET 9 + SignalR WebSocket)
+{$MAUNYUCI_API_DOMAIN:api.beyondtalentservice.id} {
+    import security_headers
+    header X-Frame-Options "DENY"
+
+    # Batas ukuran body request (melindungi dari payload flood, cukup untuk upload gambar 5 MB + overhead)
+    request_body {
+        max_size 15MB
+    }
+
+    reverse_proxy maunyuci_api:8080 {
+        health_uri /health
+        health_interval 30s
+        health_timeout 5s
+    }
+}
+
+# 2. Beyond Office Workspace (Laravel)
+{$BEYOND_OFFICE_DOMAIN:office.beyondtalentservice.id} {
+    import security_headers
+
+    request_body {
+        max_size 25MB
+    }
+
+    reverse_proxy beyond_office_app:80
+}

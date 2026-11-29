@@ -23,6 +23,14 @@ namespace MauNyuci.Api.Repositories.Implementations
 
         public async Task<Store> CreateAsync(Store store)
         {
+            // Promosikan user menjadi Owner secara atomik jika belum
+            var user = await _context.User.FirstOrDefaultAsync(u => u.Id == store.OwnerId);
+            if (user != null && user.Role != "Owner")
+            {
+                user.Role = "Owner";
+                user.UpdatedAt = DateTime.UtcNow;
+            }
+
             await _context.Store.AddAsync(store);
             await _context.SaveChangesAsync();
             return store;
@@ -70,6 +78,24 @@ namespace MauNyuci.Api.Repositories.Implementations
             _context.Store.Update(store);
             await _context.SaveChangesAsync();
             return store;
+        }
+
+        public async Task PromoteUserToOwnerAsync(Guid userId)
+        {
+            var user = await _context.User.FirstOrDefaultAsync(u => u.Id == userId);
+            if (user != null && user.Role != "Owner")
+            {
+                user.Role = "Owner";
+                user.UpdatedAt = DateTime.UtcNow;
+                await _context.SaveChangesAsync();
+            }
+        }
+
+        public async Task<bool> IsPhoneNumberExistsAsync(string phoneNumber, Guid? excludeStoreId = null)
+        {
+            return await _context.Store.AnyAsync(s => 
+                s.StorePhoneNumber == phoneNumber && 
+                (!excludeStoreId.HasValue || s.Id != excludeStoreId.Value));
         }
     }
 }

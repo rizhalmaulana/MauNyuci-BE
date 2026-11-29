@@ -29,10 +29,17 @@ namespace MauNyuci.Api.Data
         public DbSet<InventoryTransaction> InventoryTransactions { get; set; }
         public DbSet<PromoBanner> PromoBanners { get; set; }
         public DbSet<MembershipTier> MembershipTiers { get; set; }
+        public DbSet<RefreshToken> RefreshTokens { get; set; }
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
             base.OnModelCreating(modelBuilder);
+
+            modelBuilder.Entity<RefreshToken>()
+                .HasOne(rt => rt.User)
+                .WithMany()
+                .HasForeignKey(rt => rt.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
 
             modelBuilder.Entity<Notification>()
                 .HasOne(n => n.User)
