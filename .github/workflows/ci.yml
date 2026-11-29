@@ -1,14 +1,19 @@
-name: MauNyuci Backend CI
+name: MauNyuci Backend CI/CD
 
 on:
   push:
     branches: [ main, develop ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: maunyuci-backend-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-test:
-    name: Build, Test & Verify Docker Image
+    name: Build & Automated Tests
     runs-on: ubuntu-latest
 
     steps:
@@ -26,8 +31,100 @@ jobs:
       - name: Build (Release)
         run: dotnet build MauNyuci.sln -c Release --no-restore
 
-      - name: Run Automated Tests
+      - name: Run Automated Security & Unit Tests
         run: dotnet test MauNyuci.sln -c Release --no-build --verbosity normal
 
-      - name: Verify Docker Image Build
-        run: docker build -t maunyuci-api:ci-check .
+  build-and-push-image:
+    name: Build & Push Docker Image (GHCR)
+    runs-on: ubuntu-latest
+    needs: build-and-test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-vps:
+    name: Auto-Deploy to VPS (Zero-Build Pull)
+    runs-on: ubuntu-latest
+    needs: build-and-push-image
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: read
+
+    steps:
+      - name: Deploy new image to VPS via SSH
+        uses: appleboy/ssh-action@v1.2.2
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: 22
+          envs: GHCR_USER,GHCR_TOKEN,IMAGE_NAME
+          script: |
+            set -euo pipefail
+            echo "=== [1/4] Login GHCR & Pull Image ==="
+            echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+            cd /srv/maunyuci
+            git pull --ff-only
+            docker compose pull maunyuci_api
+
+            echo "=== [2/4] Recreate Container (Zero-Build) ==="
+            docker compose up -d --no-build maunyuci_api
+            docker logout ghcr.io || true
+
+            echo "=== [3/4] Wait & Verify /health ==="
+            for i in $(seq 1 15); do
+              if curl -fsS https://api.beyondtalentservice.id/health; then
+                echo ""
+                echo "[OK] Health check passed!"
+                break
+              fi
+              if [ "$i" -eq 15 ]; then
+                echo "[ERROR] Health check gagal setelah 30 detik!"
+                docker logs maunyuci_api --tail 40
+                exit 1
+              fi
+              sleep 2
+            done
+
+            echo "=== [4/4] Cleanup old unused images ==="
+            docker image prune -f >/dev/null 2>&1 || true
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_NAME: ghcr.io/${{ github.repository }}:latest

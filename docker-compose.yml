@@ -47,7 +47,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: maunyuci-api:latest
+    image: ${MAUNYUCI_IMAGE:-ghcr.io/rizhalmaulana/maunyuci-be:latest}
     container_name: maunyuci_api
     restart: unless-stopped
     # Mitigasi Noisy Neighbor (Resource Limits)
@@ -78,8 +78,9 @@ services:
       # Inject file konfigurasi & kredensial Firebase dari host ke dalam container (ReadOnly)
       - ./MauNyuci.Api/appsettings.Production.json:/app/appsettings.Production.json:ro
       - ./MauNyuci.Api/firebase-service-account.json:/app/firebase-service-account.json:ro
-      # Persist file rolling log Serilog
+      # Persist file rolling log Serilog & ASP.NET DataProtection keys
       - api_logs:/app/logs
+      - api_dataprotection:/home/app/.aspnet/DataProtection-Keys
     logging: *default-logging
     networks:
       maunyuci_internal:
@@ -91,6 +92,7 @@ services:
 volumes:
   postgres_data:
   api_logs:
+  api_dataprotection:
 
 networks:
   maunyuci_internal:

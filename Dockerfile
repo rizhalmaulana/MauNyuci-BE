@@ -17,8 +17,9 @@ FROM base AS final
 WORKDIR /app
 COPY --from=publish /app/publish .
 
-# Siapkan folder logs yang dapat ditulis oleh non-root user ($APP_UID)
-RUN mkdir -p /app/logs && chown -R $APP_UID:$APP_UID /app/logs
+# Siapkan folder logs & ASP.NET DataProtection keys yang dapat ditulis oleh non-root user ($APP_UID)
+RUN mkdir -p /app/logs /home/app/.aspnet/DataProtection-Keys \
+    && chown -R $APP_UID:$APP_UID /app/logs /home/app/.aspnet
 
 # Environment vars untuk memastikan berjalan di Production dan listen di port 8080
 ENV ASPNETCORE_ENVIRONMENT=Production
